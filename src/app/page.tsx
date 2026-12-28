@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FaEdit, FaTrash, FaPlus } from "react-icons/fa";
+import { isChecklistState } from "@/lib/checklist-state";
 
 // Tipos de checklist disponíveis
 const tiposChecklist = [
@@ -83,9 +84,16 @@ function getEmptyNewItems(categorias: string[]): { [categoria: string]: string }
   return obj;
 }
 
+type LoadStatus = "loading" | "ready" | "error";
+
 export default function Home() {
   const [isClient, setIsClient] = useState(false);
-  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadStatus, setLoadStatus] = useState<LoadStatus>("loading");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const allowPersistRef = useRef(false);
+  const loadRequestIdRef = useRef(0);
+  const savingRef = useRef(false);
+  const pendingSaveRef = useRef(false);
 
   // Tipo de checklist selecionado
   const [tipoAtual, setTipoAtual] = useState<TipoChecklist>("Compras");
@@ -101,6 +109,8 @@ export default function Home() {
     });
     return initial as Checklists;
   });
+  const checklistsRef = useRef(checklists);
+  checklistsRef.current = checklists;
 
   // Estado para inputs de novos itens por categoria
   const [newItems, setNewItems] = useState<{ [categoria: string]: string }>(() =>
@@ -118,25 +128,44 @@ export default function Home() {
   // Modo de edição
   const [modoEdicao, setModoEdicao] = useState(false);
 
+  const carregarEstado = async () => {
+    const requestId = ++loadRequestIdRef.current;
+    allowPersistRef.current = false;
+    setLoadStatus("loading");
+    setSaveError(null);
+
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error("Falha ao carregar os dados salvos");
+      }
+
+      const json = await res.json();
+      if (requestId !== loadRequestIdRef.current) return;
+
+      if (json.data == null) {
+        setLoadStatus("ready");
+        return;
+      }
+
+      if (!isChecklistState(json.data)) {
+        throw new Error("Os dados salvos estão em formato inválido");
+      }
+
+      setChecklists(json.data);
+      setLoadStatus("ready");
+    } catch (err) {
+      console.error("Erro ao carregar estado do servidor", err);
+      if (requestId !== loadRequestIdRef.current) return;
+      allowPersistRef.current = false;
+      setLoadStatus("error");
+    }
+  };
+
   // Carregar do servidor no client
   useEffect(() => {
     setIsClient(true);
-
-    (async () => {
-      try {
-        const res = await fetch('/api/state');
-        if (res.ok) {
-          const json = await res.json();
-          if (json.data) {
-            setChecklists(json.data);
-          }
-        }
-      } catch (err) {
-        console.error('Erro ao carregar estado do servidor', err);
-      } finally {
-        setHasLoaded(true);
-      }
-    })();
+    void carregarEstado();
   }, []);
 
   useEffect(() => {
@@ -159,15 +188,49 @@ export default function Home() {
     setNewItems(getEmptyNewItems(checklists[tipoAtual]?.categorias || categoriasPadrao[tipoAtual]));
   }, [tipoAtual, checklists]);
 
-  // Persistir no servidor somente após a carga inicial
+  const salvarEstado = async () => {
+    if (savingRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+
+    savingRef.current = true;
+    try {
+      do {
+        pendingSaveRef.current = false;
+        const res = await fetch("/api/state", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ data: checklistsRef.current }),
+        });
+
+        if (!res.ok) {
+          throw new Error("Falha ao salvar");
+        }
+
+        setSaveError(null);
+      } while (pendingSaveRef.current);
+    } catch (err) {
+      console.error("Erro ao salvar estado no servidor", err);
+      setSaveError("Não foi possível salvar as alterações. Tente de novo.");
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  // Persistir no servidor somente após uma carga bem-sucedida.
+  // A primeira execução depois da carga só libera as gravações seguintes,
+  // para não reenviar o estado inicial vazio por cima do banco.
   useEffect(() => {
-    if (!isClient || !hasLoaded) return;
-    fetch('/api/state', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: checklists })
-    }).catch(err => console.error('Erro ao salvar estado no servidor', err));
-  }, [checklists, isClient, hasLoaded]);
+    if (!isClient || loadStatus !== "ready") return;
+
+    if (!allowPersistRef.current) {
+      allowPersistRef.current = true;
+      return;
+    }
+
+    void salvarEstado();
+  }, [checklists, isClient, loadStatus]);
 
 
   // Adicionar item em uma categoria
@@ -331,13 +394,35 @@ export default function Home() {
   };
 
   // Só renderiza após montar no client
-  if (!isClient) return null;
+  if (!isClient || loadStatus === "loading") {
+    return (
+      <div className="container" style={{ textAlign: "center", marginTop: 40 }}>
+        Carregando listas...
+      </div>
+    );
+  }
+
+  if (loadStatus === "error") {
+    return (
+      <div className="container" style={{ textAlign: "center", marginTop: 40 }}>
+        <p>Não foi possível carregar suas listas. Nada foi alterado.</p>
+        <button className="botao-adicionar" onClick={() => void carregarEstado()}>
+          Tentar de novo
+        </button>
+      </div>
+    );
+  }
 
   const categorias = checklists[tipoAtual].categorias;
   const items = checklists[tipoAtual].items;
 
   return (
     <div className="container">
+      {saveError && (
+        <p style={{ textAlign: "center", color: "#b00", marginBottom: 12 }}>
+          {saveError}
+        </p>
+      )}
       <div style={{ marginBottom: 12, textAlign: "center" }}>
         <label style={{ fontWeight: 500, marginRight: 8 }}>Tipo de Checklist:</label>
         <select
